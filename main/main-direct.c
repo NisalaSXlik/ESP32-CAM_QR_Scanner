@@ -2,13 +2,14 @@
 #include <string.h>
 
 #include <stdlib.h>
-#include <stdint.h>
 
 #include "jpeg_decoder.h"
 #include "quirc.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "img_converters.h"
 #include "esp_heap_caps.h"
 
 #include "esp_log.h"
@@ -25,6 +26,12 @@ static const char *TAG = "CAM_PREVIEW";
 
 #define WIFI_SSID "ESP32_QR_CAMERA"
 #define WIFI_PASSWORD "12345678"
+
+static SemaphoreHandle_t preview_mutex = NULL;
+static uint8_t *preview_buf = NULL;
+static size_t preview_len = 0;
+static size_t preview_width = 0;
+static size_t preview_height = 0;
 
 /* AI-Thinker ESP32-CAM pin mapping */
 
@@ -48,13 +55,9 @@ static const char *TAG = "CAM_PREVIEW";
 #define CAM_PIN_PCLK 22
 
 static struct quirc *qr = NULL;
-static uint8_t *rgb_buffer = NULL;
-static uint8_t *gray_buffer = NULL;
 
 static int image_width = 0;
 static int image_height = 0;
-
-static size_t rgb_buffer_size = 0;
 
 #define QR_PAYLOAD_MAX 512
 
@@ -67,6 +70,8 @@ typedef struct
 {
     uint8_t *data;
     size_t len;
+    size_t width;
+    size_t height;
 } qr_frame_t;
 
 static QueueHandle_t qr_queue;
@@ -97,9 +102,9 @@ static esp_err_t camera_init(void)
         .ledc_timer = LEDC_TIMER_0,
         .ledc_channel = LEDC_CHANNEL_0,
 
-        .pixel_format = PIXFORMAT_JPEG,
-        .frame_size = FRAMESIZE_320X320, // 640x480: fast decode, fits in RAM, sharp enough for QR
-        .jpeg_quality = 12,
+        .pixel_format = PIXFORMAT_GRAYSCALE,
+        .frame_size = FRAMESIZE_QVGA, // 640x480: fast decode, fits in RAM, sharp enough for QR
+        //.jpeg_quality = 12,
         .fb_count = 2,
         .fb_location = CAMERA_FB_IN_PSRAM,
         .grab_mode = CAMERA_GRAB_LATEST
@@ -113,96 +118,17 @@ static esp_err_t camera_init(void)
         return err;
     }
 
-    // 2. PASTE HERE (right after esp_camera_init succeeds)
+    // pointer to the sensor
     sensor_t *s = esp_camera_sensor_get();
     if (s != NULL)
     {
         s->set_sharpness(s, 2); // Range: -2 to 2 (2 makes QR edges very crisp)
         s->set_contrast(s, 1);  // Range: -2 to 2 (helps separate black/white squares)
+        s->set_hmirror(s, 1);
     }
 
     return ESP_OK;
 }
-
-#define LOG_BUF_SIZE (32 * 1024) // 32 KB log buffer in PSRAM
-
-static char *log_ring_buf = NULL;
-static size_t log_head = 0;
-static bool log_wrapped = false;
-static SemaphoreHandle_t log_mutex = NULL;
-static vprintf_like_t orig_vprintf = NULL;
-
-static int web_log_vprintf(const char *fmt, va_list args)
-{
-    // 1. Still print to USB Serial Monitor as normal
-    va_list args_copy;
-    va_copy(args_copy, args);
-    int len = orig_vprintf(fmt, args_copy);
-    va_end(args_copy);
-
-    // 2. Save into PSRAM ring buffer (skip if called from an ISR)
-    if (log_ring_buf && log_mutex && !xPortInIsrContext()) {
-        char temp[256];
-        int n = vsnprintf(temp, sizeof(temp), fmt, args);
-        if (n > 0) {
-            if (n >= sizeof(temp)) n = sizeof(temp) - 1;
-            if (xSemaphoreTake(log_mutex, 0) == pdTRUE) {
-                for (int i = 0; i < n; i++) {
-                    log_ring_buf[log_head] = temp[i];
-                    log_head = (log_head + 1) % LOG_BUF_SIZE;
-                    if (log_head == 0) log_wrapped = true;
-                }
-                xSemaphoreGive(log_mutex);
-            }
-        }
-    }
-    return len;
-}
-
-static void init_web_logger(void)
-{
-    log_mutex = xSemaphoreCreateMutex();
-    log_ring_buf = heap_caps_malloc(LOG_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (log_ring_buf && log_mutex) {
-        orig_vprintf = esp_log_set_vprintf(web_log_vprintf);
-    }
-}
-
-static esp_err_t logs_handler(httpd_req_t *req)
-{
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-    if (!log_ring_buf || !log_mutex) {
-        return httpd_resp_sendstr(req, "Logger not initialized");
-    }
-
-    char *snapshot = heap_caps_malloc(LOG_BUF_SIZE + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!snapshot) {
-        return httpd_resp_send_500(req);
-    }
-
-    size_t total = 0;
-    if (xSemaphoreTake(log_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (log_wrapped) {
-            size_t tail_len = LOG_BUF_SIZE - log_head;
-            memcpy(snapshot, log_ring_buf + log_head, tail_len);
-            memcpy(snapshot + tail_len, log_ring_buf, log_head);
-            total = LOG_BUF_SIZE;
-        } else {
-            memcpy(snapshot, log_ring_buf, log_head);
-            total = log_head;
-        }
-        xSemaphoreGive(log_mutex);
-    }
-    snapshot[total] = '\0';
-
-    esp_err_t res = httpd_resp_send(req, snapshot, total);
-    free(snapshot);
-    return res;
-}
-
-
 
 static esp_err_t wifi_init(void)
 {
@@ -254,157 +180,40 @@ static bool qr_init(void)
 
 static bool prepare_image_buffers(camera_fb_t *fb)
 {
-    esp_jpeg_image_cfg_t jpeg_cfg = {
-        .indata = fb->buf,
-        .indata_size = fb->len,
-        .outbuf = NULL,
-        .outbuf_size = 0,
-        .out_format = JPEG_IMAGE_FORMAT_RGB888,
-        .out_scale = JPEG_IMAGE_SCALE_0};
-
-    esp_jpeg_image_output_t outimg = {0};
-
-    esp_err_t err = esp_jpeg_get_image_info(
-        &jpeg_cfg,
-        &outimg);
-
-    if (err != ESP_OK)
+    if (!fb || !fb->buf || fb->width == 0 || fb->height == 0)
     {
-        ESP_LOGE(TAG, "JPEG image information failed: %s",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "Invalid grayscale frame dimensions");
         return false;
     }
 
-    if (image_width == outimg.width &&
-        image_height == outimg.height &&
-        rgb_buffer && gray_buffer)
+    // Already sized properly for quirc
+    if (image_width == fb->width && image_height == fb->height)
     {
         return true;
     }
 
-    free(rgb_buffer);
-    free(gray_buffer);
-
-    rgb_buffer = heap_caps_malloc(
-        outimg.output_len,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-    rgb_buffer_size = outimg.output_len;
-
-    gray_buffer = heap_caps_malloc(
-        (size_t)outimg.width * outimg.height,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-    if (!rgb_buffer || !gray_buffer)
+    if (quirc_resize(qr, fb->width, fb->height) < 0)
     {
-        ESP_LOGE(TAG, "Image buffer allocation failed");
-        free(rgb_buffer);
-        free(gray_buffer);
-        rgb_buffer = NULL;
-        gray_buffer = NULL;
+        ESP_LOGE(TAG, "quirc resize failed (%dx%d)", fb->width, fb->height);
         return false;
     }
 
-    image_width = outimg.width;
-    image_height = outimg.height;
+    image_width = fb->width;
+    image_height = fb->height;
 
-    if (quirc_resize(qr, image_width, image_height) < 0)
-    {
-        ESP_LOGE(TAG, "quirc resize failed");
-        return false;
-    }
-
-    ESP_LOGI(TAG, "Image buffers ready: %dx%d, RGB=%u bytes",
-             image_width,
-             image_height,
-             (unsigned)outimg.output_len);
-
-    return true;
-}
-
-static bool jpeg_to_grayscale(camera_fb_t *fb)
-{
-    if (!prepare_image_buffers(fb))
-    {
-        return false;
-    }
-
-    esp_jpeg_image_cfg_t jpeg_cfg = {
-        .indata = fb->buf,
-        .indata_size = fb->len,
-        .outbuf = rgb_buffer,
-        .outbuf_size = rgb_buffer_size,
-        .out_format = JPEG_IMAGE_FORMAT_RGB888,
-        .out_scale = JPEG_IMAGE_SCALE_0};
-
-    esp_jpeg_image_output_t outimg = {0};
-
-    esp_err_t err = esp_jpeg_decode(&jpeg_cfg, &outimg);
-
-    ESP_LOGI(TAG, "RGB sample: %u %u %u | %u %u %u",
-             rgb_buffer[0], rgb_buffer[1], rgb_buffer[2],
-             rgb_buffer[300], rgb_buffer[301], rgb_buffer[302]);
-
-    if (err != ESP_OK)
-    {
-        ESP_LOGE(TAG, "JPEG decoding failed: %s",
-                 esp_err_to_name(err));
-        return false;
-    }
-
-    if (outimg.width != image_width ||
-        outimg.height != image_height)
-    {
-        ESP_LOGE(TAG, "Unexpected decoded dimensions");
-        return false;
-    }
-
-    size_t pixels = (size_t)image_width * image_height;
-
-    for (size_t i = 0; i < pixels; i++)
-    {
-        uint8_t r = rgb_buffer[i * 3];
-        uint8_t g = rgb_buffer[i * 3 + 1];
-        uint8_t b = rgb_buffer[i * 3 + 2];
-
-        gray_buffer[i] =
-            (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
-    }
-
-    uint8_t min_val = 255;
-    uint8_t max_val = 0;
-
-    for (size_t i = 0; i < pixels; i++)
-    {
-        if (gray_buffer[i] < min_val)
-            min_val = gray_buffer[i];
-
-        if (gray_buffer[i] > max_val)
-            max_val = gray_buffer[i];
-    }
-
-    ESP_LOGI(TAG, "Grayscale: min=%u max=%u first=%u middle=%u last=%u",
-             min_val, max_val,
-             gray_buffer[0],
-             gray_buffer[pixels / 2],
-             gray_buffer[pixels - 1]);
-
+    ESP_LOGI(TAG, "quirc resized for grayscale: %dx%d", image_width, image_height);
     return true;
 }
 
 static void qr_process_frame(camera_fb_t *fb)
 {
-    if (!jpeg_to_grayscale(fb))
-    {
-        ESP_LOGW(TAG, "Grayscale conversion failed");
+    if (!prepare_image_buffers(fb))
         return;
-    }
 
-    int width;
-    int height;
+    int width = 0;
+    int height = 0;
 
     uint8_t *image = quirc_begin(qr, &width, &height);
-
     if (!image)
     {
         ESP_LOGE(TAG, "quirc image buffer unavailable");
@@ -418,89 +227,50 @@ static void qr_process_frame(camera_fb_t *fb)
         return;
     }
 
-    memcpy(
-        image,
-        gray_buffer,
-        (size_t)width * height);
-
+    memcpy(image, fb->buf, (size_t)width * height);
     quirc_end(qr);
     vTaskDelay(1);
 
     int count = quirc_count(qr);
-
-    ESP_LOGI(TAG, "QR candidates: %d", count);
+    if (count > 0)
+    {
+        ESP_LOGI(TAG, "QR candidates: %d", count);
+    }
 
     for (int i = 0; i < count; i++)
     {
         struct quirc_code code = {0};
         struct quirc_data data = {0};
 
-        ESP_LOGI(TAG, "Extracting QR candidate %d", i);
-
         quirc_extract(qr, i, &code);
-
-        for (int j = 0; j < 4; j++)
-        {
-            ESP_LOGI(TAG, "Corner %d: x=%d y=%d", j, code.corners[j].x, code.corners[j].y);
-        }
-
-        ESP_LOGI(TAG, "Extracted QR grid (%d x %d):", code.size, code.size);
-
-        for (int y = 0; y < code.size; y++)
-        {
-            char row[QUIRC_MAX_GRID_SIZE + 1];
-
-            for (int x = 0; x < code.size; x++)
-            {
-                int i = y * code.size + x;
-
-                uint8_t bit = code.cell_bitmap[i >> 3] & (1 << (i & 7));
-
-                row[x] = bit ? '#' : '.';
-            }
-
-            row[code.size] = '\0';
-
-            ESP_LOGI(TAG, "Row %02d: %s", y, row);
-        }
-
-        ESP_LOGI(TAG, "Decoding QR candidate %d", i);
-
         quirc_decode_error_t err = quirc_decode(&code, &data);
-
-        ESP_LOGI(TAG, "Decode result: %d (%s)", (int)err, quirc_strerror(err));
 
         if (err != QUIRC_SUCCESS)
         {
             struct quirc_code flipped = code;
-
             quirc_flip(&flipped);
-
             err = quirc_decode(&flipped, &data);
-
-            ESP_LOGI(TAG, "Flipped decode: %s",
-                     quirc_strerror(err));
         }
 
-        ESP_LOGI(TAG, "QR CODE DECODED");
-
-        char payload[QR_PAYLOAD_MAX];
-
-        size_t len = data.payload_len;
-
-        if (len >= sizeof(payload))
+        // Only update payload when decode actually succeeds!
+        if (err == QUIRC_SUCCESS)
         {
-            len = sizeof(payload) - 1;
+            char payload[QR_PAYLOAD_MAX];
+            size_t len = data.payload_len;
+            if (len >= sizeof(payload))
+            {
+                len = sizeof(payload) - 1;
+            }
+
+            memcpy(payload, data.payload, len);
+            payload[len] = '\0';
+
+            portENTER_CRITICAL(&qr_payload_mux);
+            memcpy(latest_qr_payload, payload, len + 1);
+            portEXIT_CRITICAL(&qr_payload_mux);
+
+            ESP_LOGI(TAG, "QR CODE DECODED | Payload: %s", payload);
         }
-
-        memcpy(payload, data.payload, len);
-        payload[len] = '\0';
-
-        portENTER_CRITICAL(&qr_payload_mux);
-        memcpy(latest_qr_payload, payload, len + 1);
-        portEXIT_CRITICAL(&qr_payload_mux);
-
-        ESP_LOGI(TAG, "Payload: %s", payload);
 
         vTaskDelay(1);
     }
@@ -523,7 +293,9 @@ static void qr_worker_task(void *arg)
         camera_fb_t fb = {
             .buf = frame.data,
             .len = frame.len,
-            .format = PIXFORMAT_JPEG};
+            .width = frame.width,
+            .height = frame.height,
+            .format = PIXFORMAT_GRAYSCALE};
 
         qr_process_frame(&fb);
 
@@ -534,41 +306,63 @@ static void qr_worker_task(void *arg)
     }
 }
 
-static void qr_submit_frame(camera_fb_t *fb)
+static void camera_capture_task(void *arg)
 {
-    static uint32_t frame_counter = 0;
+    uint8_t frame_count = 0;
 
-    frame_counter++;
-
-    if (frame_counter % 3 != 0)
+    while (1)
     {
-        return;
-    }
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb)
+        {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
 
-    if (!qr_queue || !fb || fb->format != PIXFORMAT_JPEG)
-    {
-        return;
-    }
+        // 1. Feed QR worker queue whenever space is available
+        if (uxQueueSpacesAvailable(qr_queue) > 0)
+        {
+            uint8_t *copy = heap_caps_malloc(fb->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (copy)
+            {
+                memcpy(copy, fb->buf, fb->len);
+                qr_frame_t frame = {
+                    .data = copy,
+                    .len = fb->len,
+                    .width = fb->width,
+                    .height = fb->height};
 
-    uint8_t *copy = heap_caps_malloc(
-        fb->len,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (xQueueSend(qr_queue, &frame, 0) != pdTRUE)
+                {
+                    heap_caps_free(copy);
+                }
+            }
+        }
 
-    if (!copy)
-    {
-        ESP_LOGW(TAG, "QR frame allocation failed");
-        return;
-    }
+        // 2. Update preview buffer every 2nd frame so /capture works
+        frame_count++;
+        if (preview_mutex && (frame_count % 2 == 0))
+        {
+            if (xSemaphoreTake(preview_mutex, 0) == pdTRUE)
+            {
+                if (!preview_buf || preview_len != fb->len)
+                {
+                    heap_caps_free(preview_buf);
+                    preview_buf = heap_caps_malloc(fb->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                }
+                if (preview_buf)
+                {
+                    memcpy(preview_buf, fb->buf, fb->len);
+                    preview_len = fb->len;
+                    preview_width = fb->width;
+                    preview_height = fb->height;
+                }
+                xSemaphoreGive(preview_mutex);
+            }
+        }
 
-    memcpy(copy, fb->buf, fb->len);
-
-    qr_frame_t frame = {
-        .data = copy,
-        .len = fb->len};
-
-    if (xQueueSend(qr_queue, &frame, 0) != pdTRUE)
-    {
-        heap_caps_free(copy);
+        esp_camera_fb_return(fb);
+        vTaskDelay(pdMS_TO_TICKS(15));
     }
 }
 
@@ -620,65 +414,47 @@ static esp_err_t index_handler(httpd_req_t *req)
 
 static esp_err_t capture_handler(httpd_req_t *req)
 {
-    camera_fb_t *fb = esp_camera_fb_get();
-
-    if (!fb)
+    if (!preview_mutex || xSemaphoreTake(preview_mutex, pdMS_TO_TICKS(200)) != pdTRUE)
     {
-        ESP_LOGE(TAG, "Camera capture failed");
+        ESP_LOGE(TAG, "preview_mutex NULL or timeout");
         return httpd_resp_send_500(req);
     }
 
-    if (fb->format != PIXFORMAT_JPEG)
+    if (!preview_buf || preview_len == 0)
     {
-        esp_camera_fb_return(fb);
+        xSemaphoreGive(preview_mutex);
+        ESP_LOGE(TAG, "preview_buf empty");
         return httpd_resp_send_500(req);
     }
 
-    qr_submit_frame(fb);
+    // Wrap the grayscale preview buffer in a temporary camera_fb_t for frame2jpg
+    camera_fb_t gray_fb = {
+        .buf = preview_buf,
+        .len = preview_len,
+        .width = preview_width,
+        .height = preview_height,
+        .format = PIXFORMAT_GRAYSCALE};
+
+    uint8_t *jpg_buf = NULL;
+    size_t jpg_len = 0;
+    bool ok = frame2jpg(&gray_fb, 70, &jpg_buf, &jpg_len);
+
+    // Release mutex immediately after JPEG conversion finishes
+    xSemaphoreGive(preview_mutex);
+
+    if (!ok || !jpg_buf)
+    {
+        ESP_LOGE(TAG, "Grayscale to JPEG conversion failed");
+        return httpd_resp_send_500(req);
+    }
 
     httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
 
-    httpd_resp_set_hdr(
-        req,
-        "Cache-Control",
-        "no-store, no-cache, must-revalidate");
+    esp_err_t res = httpd_resp_send(req, (const char *)jpg_buf, jpg_len);
 
-    esp_err_t res = httpd_resp_send(
-        req,
-        (const char *)fb->buf,
-        fb->len);
-
-    ESP_LOGI(TAG, "Frame: %ux%u, %u bytes",
-             (unsigned)fb->width,
-             (unsigned)fb->height,
-             (unsigned)fb->len);
-
-    esp_camera_fb_return(fb);
-
+    free(jpg_buf); // Always free the allocated JPEG buffer
     return res;
-}
-
-static esp_err_t grayscale_handler(httpd_req_t *req)
-{
-    if (gray_buffer == NULL)
-    {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                            "Grayscale buffer unavailable");
-        return ESP_FAIL;
-    }
-
-    httpd_resp_set_type(req, "image/x-portable-graymap");
-
-    char header[64];
-    snprintf(header, sizeof(header),
-             "P5\n%d %d\n255\n", image_width, image_height);
-
-    httpd_resp_send_chunk(req, header, strlen(header));
-    httpd_resp_send_chunk(req, (const char *)gray_buffer,
-                          image_width * image_height);
-    httpd_resp_send_chunk(req, NULL, 0);
-
-    return ESP_OK;
 }
 
 static esp_err_t qr_handler(httpd_req_t *req)
@@ -703,9 +479,9 @@ static esp_err_t qr_handler(httpd_req_t *req)
 static void web_server_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-
     config.server_port = 80;
     config.max_uri_handlers = 4;
+    config.stack_size = 8192; // Increases HTTP task stack from 4KB to 8KB for frame2jpg()
 
     httpd_handle_t server = NULL;
 
@@ -721,32 +497,17 @@ static void web_server_start(void)
         .method = HTTP_GET,
         .handler = capture_handler};
 
-    httpd_uri_t grayscale_uri = {
-        .uri = "/grayscale",
-        .method = HTTP_GET,
-        .handler = grayscale_handler,
-        .user_ctx = NULL};
-
     httpd_uri_t qr_uri = {
         .uri = "/qr",
         .method = HTTP_GET,
         .handler = qr_handler,
         .user_ctx = NULL};
 
-        httpd_uri_t logs_uri = {
-    .uri = "/logs", .method = HTTP_GET, .handler = logs_handler
-};
-httpd_register_uri_handler(server, &logs_uri);
-
-
     ESP_ERROR_CHECK(httpd_register_uri_handler(
         server, &index_uri));
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(
         server, &capture_uri));
-
-    ESP_ERROR_CHECK(httpd_register_uri_handler(
-        server, &grayscale_uri));
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(
         server, &qr_uri));
@@ -758,10 +519,8 @@ void app_main(void)
 {
     esp_err_t nvs_ret = nvs_flash_init();
 
-    if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES ||
-        nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
+    if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
     {
-
         ESP_ERROR_CHECK(nvs_flash_erase());
         nvs_ret = nvs_flash_init();
     }
@@ -788,19 +547,18 @@ void app_main(void)
         return;
     }
 
-    BaseType_t task_result = xTaskCreate(
-        qr_worker_task,
-        "qr_worker",
-        32768,
-        NULL,
-        4,
-        NULL);
-
-    if (task_result != pdPASS)
+    preview_mutex = xSemaphoreCreateMutex();
+    if (!preview_mutex)
     {
-        ESP_LOGE(TAG, "QR worker creation failed");
+        ESP_LOGE(TAG, "Failed to create preview_mutex");
         return;
     }
+
+    // Put lightweight camera capture on Core 0(takes < 1ms per frame)
+    xTaskCreatePinnedToCore(camera_capture_task, "cam_capture", 3072, NULL, 5, NULL, 0);
+
+    // Give heavy quirc math 100% of Core 1
+    xTaskCreatePinnedToCore(qr_worker_task, "qr_worker", 32768, NULL, 5, NULL, 1);
 
     ESP_ERROR_CHECK(wifi_init());
 

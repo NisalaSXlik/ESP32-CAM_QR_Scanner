@@ -93,12 +93,12 @@ static esp_err_t camera_init(void)
         .pin_href = CAM_PIN_HREF,
         .pin_pclk = CAM_PIN_PCLK,
 
-        .xclk_freq_hz = 10000000,
+        .xclk_freq_hz = 16000000,
         .ledc_timer = LEDC_TIMER_0,
         .ledc_channel = LEDC_CHANNEL_0,
 
         .pixel_format = PIXFORMAT_JPEG,
-        .frame_size = FRAMESIZE_320X320, // 640x480: fast decode, fits in RAM, sharp enough for QR
+        .frame_size = FRAMESIZE_QVGA, // 640x480: fast decode, fits in RAM, sharp enough for QR
         .jpeg_quality = 12,
         .fb_count = 2,
         .fb_location = CAMERA_FB_IN_PSRAM,
@@ -117,6 +117,7 @@ static esp_err_t camera_init(void)
     sensor_t *s = esp_camera_sensor_get();
     if (s != NULL)
     {
+        s->set_hmirror(s, 1);
         s->set_sharpness(s, 2); // Range: -2 to 2 (2 makes QR edges very crisp)
         s->set_contrast(s, 1);  // Range: -2 to 2 (helps separate black/white squares)
     }

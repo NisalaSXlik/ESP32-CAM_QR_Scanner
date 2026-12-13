@@ -173,21 +173,9 @@ static bool qr_init(void)
     return true;
 }
 
-static bool prepare_image_buffers(camera_fb_t *fb)
+static bool prepare_image_buffers(esp_jpeg_image_cfg_t *jpeg_cfg, esp_jpeg_image_output_t *outimg)
 {
-    esp_jpeg_image_cfg_t jpeg_cfg = {
-        .indata = fb->buf,
-        .indata_size = fb->len,
-        .outbuf = NULL,
-        .outbuf_size = 0,
-        .out_format = JPEG_IMAGE_FORMAT_RGB888,
-        .out_scale = JPEG_IMAGE_SCALE_0};
-
-    esp_jpeg_image_output_t outimg = {0};
-
-    esp_err_t err = esp_jpeg_get_image_info(
-        &jpeg_cfg,
-        &outimg);
+    esp_err_t err = esp_jpeg_get_image_info(jpeg_cfg, outimg);
 
     if (err != ESP_OK)
     {
@@ -196,8 +184,8 @@ static bool prepare_image_buffers(camera_fb_t *fb)
         return false;
     }
 
-    if (image_width == outimg.width &&
-        image_height == outimg.height &&
+    if (image_width == outimg->width &&
+        image_height == outimg->height &&
         rgb_buffer && gray_buffer)
     {
         return true;
@@ -207,13 +195,13 @@ static bool prepare_image_buffers(camera_fb_t *fb)
     free(gray_buffer);
 
     rgb_buffer = heap_caps_malloc(
-        outimg.output_len,
+        outimg->output_len,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
-    rgb_buffer_size = outimg.output_len;
+    rgb_buffer_size = outimg->output_len;
 
     gray_buffer = heap_caps_malloc(
-        (size_t)outimg.width * outimg.height,
+        (size_t)outimg->width * outimg->height,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     if (!rgb_buffer || !gray_buffer)
@@ -226,8 +214,8 @@ static bool prepare_image_buffers(camera_fb_t *fb)
         return false;
     }
 
-    image_width = outimg.width;
-    image_height = outimg.height;
+    image_width = outimg->width;
+    image_height = outimg->height;
 
     if (quirc_resize(qr, image_width, image_height) < 0)
     {
@@ -238,18 +226,13 @@ static bool prepare_image_buffers(camera_fb_t *fb)
     ESP_LOGI(TAG, "Image buffers ready: %dx%d, RGB=%u bytes",
              image_width,
              image_height,
-             (unsigned)outimg.output_len);
+             (unsigned)outimg->output_len);
 
     return true;
 }
 
 static bool jpeg_to_grayscale(camera_fb_t *fb)
 {
-    if (!prepare_image_buffers(fb))
-    {
-        return false;
-    }
-
     esp_jpeg_image_cfg_t jpeg_cfg = {
         .indata = fb->buf,
         .indata_size = fb->len,
@@ -259,6 +242,11 @@ static bool jpeg_to_grayscale(camera_fb_t *fb)
         .out_scale = JPEG_IMAGE_SCALE_0};
 
     esp_jpeg_image_output_t outimg = {0};
+
+    if (!prepare_image_buffers(&jpeg_cfg, &outimg))
+    {
+        return false;
+    }
 
     esp_err_t err = esp_jpeg_decode(&jpeg_cfg, &outimg);
 
